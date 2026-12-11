@@ -44,6 +44,8 @@
 #define MAX_EVENTS   100
 #define MAX_ACCEPT   64
 #define LINE_MAX     65536
+#define COMP_LIMIT   5       /* 停检温漂累计绝对值上限，超过即熔断 */
+#define COMP_WINDOW_MS 1000  /* 熔断判定窗口 */
 
 #define gettid() ((pid_t)syscall(SYS_gettid))
 
@@ -57,6 +59,21 @@ struct slot {
     char state_path[PATH_LEN];
     char gate_path[PATH_LEN];
     long started_at;
+
+    /* 停检温漂补正 */
+    int  comp;                     /* 累计整数脉冲（正负均有） */
+    int  pulse_count;              /* 已接收脉冲笔数 */
+    int  window_open;              /* 是否已开启 1 秒累计窗口 */
+    long last_pulse_ms;            /* 最近一笔脉冲时刻 */
+    int  trip_pending;             /* 熔断挂起：禁止放行，待落 ESTOP */
+    int  trip;                     /* 已熔断急停 */
+    int  blocked;                  /* 补正拒收：非停检阶段 */
+    int  rejected_phase;           /* 拒收时的现态（HEAT1/HOLD/...） */
+    long last_comp_ms;
+    /* 强制回收 / 直采自锁诊断 */
+    int  self_lock_detected;
+    int  reclaimed;
+    long reclaimed_at;
 };
 
 struct acceptor {
@@ -216,6 +233,63 @@ static int worker_phase_is(const char *path, const char *want) {
     return strncmp(p, want, wl) == 0 && p[wl] == '"';
 }
 
+/* 读槽位状态文件里的字符串字段（写进 out，缺省为空） */
+static void worker_json_str(const char *path, const char *key,
+                            char *out, size_t outsz) {
+    out[0] = 0;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return;
+    char buf[8192];
+    ssize_t rn = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (rn <= 0) return;
+    buf[rn] = 0;
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\":\"", key);
+    char *p = strstr(buf, pat);
+    if (!p) return;
+    p += strlen(pat);
+    char *q = strchr(p, '"');
+    if (!q) return;
+    size_t n = (size_t)(q - p);
+    if (n >= outsz) n = outsz - 1;
+    memcpy(out, p, n);
+    out[n] = 0;
+}
+
+/* 读槽位状态里的嵌套字段 "direct_sample":{...} 中的字符串值。
+ * 只在该对象范围内查找，避免命中外层同名字段。 */
+static void worker_sample_str(const char *path, const char *key,
+                              char *out, size_t outsz) {
+    out[0] = 0;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return;
+    char buf[8192];
+    ssize_t rn = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (rn <= 0) return;
+    buf[rn] = 0;
+    char *obj = strstr(buf, "\"direct_sample\":{");
+    if (!obj) return;
+    char *end = strchr(obj, '}');
+    if (!end) return;
+    char *p = obj;
+    while (p < end) {
+        char pat[64];
+        snprintf(pat, sizeof(pat), "\"%s\":\"", key);
+        p = strstr(p, pat);
+        if (!p || p >= end) return;
+        p += strlen(pat);
+        char *q = strchr(p, '"');
+        if (!q || q > end) return;
+        size_t n = (size_t)(q - p);
+        if (n >= outsz) n = outsz - 1;
+        memcpy(out, p, n);
+        out[n] = 0;
+        return;
+    }
+}
+
 /*
  * 控台重拉时扫描 data-dir，把历史槽位状态（含上次强杀遗留的 ESTOP）
  * 重新装载进内存，使旧记录/旧合格单在新控台上照常可查。
@@ -240,6 +314,7 @@ static void load_slot_history(void) {
         struct slot *s = &G.slots[idx];
         /* 仅当该进程已不在（重拉场景）才标记为历史；活着的不覆盖 */
         int still = (wpid > 0 && kill((pid_t)wpid, 0) == 0);
+        memset(s, 0, sizeof(*s));
         s->used = 1; s->slot = slot;
         snprintf(s->state_path, sizeof(s->state_path), "%s", sp);
         snprintf(s->gate_path, sizeof(s->gate_path), "%s", gp);
@@ -249,6 +324,8 @@ static void load_slot_history(void) {
             s->exit_code = ecode;
             s->term_sig = term;
         }
+        s->comp = worker_json_int(sp, "temp_comp", 0);
+        s->pulse_count = worker_json_int(sp, "pulse_count", 0);
     }
     closedir(d);
     pthread_mutex_unlock(&G.lock);
@@ -285,6 +362,76 @@ static int count_all_threads(void) {
     while ((de = readdir(d))) if (de->d_name[0] != '.') n++;
     closedir(d);
     return n;
+}
+
+static int phase_index(const char *name) {
+    static const char *PN[] = { "HEAT1", "HOLD", "HEAT2", "DONE", "ESTOP" };
+    for (int i = 0; i < 5; i++) if (!strcmp(name, PN[i])) return i;
+    return 0;
+}
+
+/* 把累计补正原子落盘给 worker（worker 每拍读一次） */
+static void write_comp_file(struct slot *s) {
+    char path[PATH_LEN];
+    snprintf(path, sizeof(path), "%s/comp_slot%d.json", G.data_dir, s->slot);
+    char body[256];
+    snprintf(body, sizeof(body), "{\"comp\":%d,\"pulses\":%d,\"updated_at_ms\":%ld}\n",
+             s->comp, s->pulse_count, now_ms());
+    atomic_write(path, body);
+}
+
+/* 熔断挂起：禁放行、不出单，稍后由维护线程落 ESTOP 并结束子进程 */
+static void arm_trip_locked(struct slot *s, int pulse, int magnitude) {
+    s->trip_pending = 1;
+    evf_locked("%d 号槽停检脉冲 %+d 后累计 %+d，绝对值超 %d（%d 内），熔断急停",
+               s->slot, pulse, s->comp, COMP_LIMIT, magnitude);
+}
+
+/* 维护线程：处理熔断挂起的槽位（必须放在锁外做信号与落盘） */
+static void service_trips(void) {
+    int slots[MAX_SLOTS], n = 0;
+    pthread_mutex_lock(&G.lock);
+    for (int i = 0; i < MAX_SLOTS; i++) {
+        struct slot *s = &G.slots[i];
+        if (s->used && s->alive && s->trip_pending && !s->trip) {
+            s->trip_pending = 0;
+            s->trip = 1;
+            slots[n++] = i;
+        }
+    }
+    pthread_mutex_unlock(&G.lock);
+    for (int k = 0; k < n; k++) {
+        struct slot *s = &G.slots[slots[k]];
+        if (s->worker_pid > 0) kill(s->worker_pid, SIGTERM);
+    }
+}
+
+/* 维护线程：发现 worker 已自锁即登记诊断。
+ * 判据必须包含"原样直采已进入 DEADLOCK"：单线程 worker 正常写账本时也会
+ * 短暂持有同一把锁，不能把这种正常持有误判成自锁。 */
+static void service_self_lock(void) {
+    int slots[MAX_SLOTS], n = 0;
+    pthread_mutex_lock(&G.lock);
+    for (int i = 0; i < MAX_SLOTS; i++) {
+        struct slot *s = &G.slots[i];
+        if (!s->used || !s->alive || s->self_lock_detected) continue;
+        char ds[32];
+        worker_sample_str(s->state_path, "state", ds, sizeof(ds));
+        if (worker_json_int(s->state_path, "lock_holder_is_self", 0) == 1
+            && worker_json_int(s->state_path, "thread_count", 0) == 1
+            && worker_json_int(s->state_path, "lock_holder_tid", -1) > 0
+            && !strcmp(ds, "DEADLOCK")) {
+            s->self_lock_detected = 1;
+            slots[n++] = i;
+        }
+    }
+    pthread_mutex_unlock(&G.lock);
+    for (int k = 0; k < n; k++) {
+        struct slot *s = &G.slots[slots[k]];
+        evf("%d 号槽 pid=%d 原样直采异步重入同锁，自锁：存活线程 1、持锁线程 %d = 自身",
+            s->slot, (int)s->worker_pid,
+            worker_json_int(s->state_path, "lock_holder_tid", -1));
+    }
 }
 
 /* ---------------- 状态落盘 ---------------- */
@@ -362,7 +509,24 @@ static void persist_state_locked(void) {
         jput(body, &n, ",\"term_sig\":");
         if (s->alive || !s->term_sig) jput(body, &n, "null");
         else jput(body, &n, "%d", s->term_sig);
-        jput(body, &n, ",\"state_path\":\"%s\",\"gate_path\":\"%s\"}",
+        jput(body, &n,
+             ",\"comp\":%d,\"pulse_count\":%d,\"trip\":%s,"
+             "\"comp_blocked\":%s,\"comp_rejected_phase\":",
+             s->comp, s->pulse_count, s->trip ? "true" : "false",
+             s->blocked ? "true" : "false");
+        if (s->blocked) {
+            static const char *PN[] = { "HEAT1", "HOLD", "HEAT2", "DONE", "ESTOP" };
+            int pi = s->rejected_phase;
+            if (pi < 0 || pi > 4) pi = 0;
+            jput(body, &n, "\"%s\"", PN[pi]);
+        } else {
+            jput(body, &n, "null");
+        }
+        jput(body, &n,
+             ",\"self_lock_detected\":%s,\"reclaimed\":%s,"
+             "\"state_path\":\"%s\",\"gate_path\":\"%s\"}",
+             s->self_lock_detected ? "true" : "false",
+             s->reclaimed ? "true" : "false",
              s->state_path, s->gate_path);
     }
 
@@ -420,7 +584,7 @@ static pid_t spawn_worker(struct spawn_req *r, char *err, size_t errsz) {
         }
         /* 子进程：装配 exec 参数 */
         char slot[24], init[24], state[PATH_LEN], gate[PATH_LEN],
-             rdir[PATH_LEN], rfd[24], seg[128], hold[16];
+             rdir[PATH_LEN], rfd[24], seg[128], hold[16], comp[PATH_LEN];
         snprintf(slot, sizeof(slot), "%d", r->slot);
         snprintf(init, sizeof(init), "25");
         snprintf(state, sizeof(state), "%s/slot%d_state.json", G.data_dir, r->slot);
@@ -428,6 +592,7 @@ static pid_t spawn_worker(struct spawn_req *r, char *err, size_t errsz) {
         snprintf(rdir, sizeof(rdir), "%s", G.report_dir);
         snprintf(rfd, sizeof(rfd), "%d", pipefd[1]);
         snprintf(hold, sizeof(hold), "%d", r->hold_first);
+        snprintf(comp, sizeof(comp), "%s/comp_slot%d.json", G.data_dir, r->slot);
         seg[0] = 0;
         for (int i = 0; i < r->nseg; i++)
             snprintf(seg + strlen(seg), sizeof(seg) - strlen(seg),
@@ -435,7 +600,8 @@ static pid_t spawn_worker(struct spawn_req *r, char *err, size_t errsz) {
         execl(G.worker_bin, "slot-worker",
               "--slot", slot, "--init", init, "--segments", seg,
               "--state", state, "--gate", gate, "--reports", rdir,
-              "--ready-fd", rfd, "--hold-first", hold, (char *)NULL);
+              "--ready-fd", rfd, "--hold-first", hold, "--comp", comp,
+              (char *)NULL);
         _exit(127);
     }
     close(pipefd[1]);  /* 父进程必须关闭写端，read 才会在握手字节后遇 EOF 返回 */
@@ -450,6 +616,8 @@ static pid_t spawn_worker(struct spawn_req *r, char *err, size_t errsz) {
 
     pthread_mutex_lock(&G.lock);
     struct slot *s = &G.slots[r->slot % MAX_SLOTS];
+    /* 新一轮派单：清掉上一轮补正/直采/回收诊断，重新计脉冲 */
+    memset(s, 0, sizeof(*s));
     s->used = 1; s->slot = r->slot;
     s->alive = 1; s->worker_pid = pid;
     s->exit_code = -1; s->term_sig = 0;
@@ -624,6 +792,9 @@ static void *reaper_main(void *arg) {
             pthread_mutex_unlock(&G.lock);
             continue;
         }
+        /* 顺手做熔断/自锁维护，避免为诊断再多起一条常驻线程 */
+        service_self_lock();
+        service_trips();
         struct timespec ts = { 0, 100 * 1000000L };
         nanosleep(&ts, NULL);
     }
@@ -642,6 +813,43 @@ static int json_get_int(const char *j, const char *key, int dflt) {
     while (*p == ' ' || *p == '\t') p++;
     if (*p < '0' || *p > '9') return dflt;
     return atoi(p);
+}
+
+/* 带符号整数字段（温漂脉冲正负均可） */
+static int json_get_sint(const char *j, const char *key, int dflt) {
+    char pat[64]; snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(j, pat);
+    if (!p) return dflt;
+    p = strchr(p + strlen(pat), ':');
+    if (!p) return dflt;
+    p++;
+    while (*p == ' ' || *p == '\t') p++;
+    int neg = 0;
+    if (*p == '-') { neg = 1; p++; }
+    if (*p < '0' || *p > '9') return dflt;
+    int v = atoi(p);
+    return neg ? -v : v;
+}
+
+/* 字符串字段：命令参数（mode 等）用。 */
+__attribute__((unused))
+static void json_get_str(const char *j, const char *key, char *out, size_t outsz) {
+    out[0] = 0;
+    char pat[64]; snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(j, pat);
+    if (!p) return;
+    p = strchr(p + strlen(pat), ':');
+    if (!p) return;
+    p++;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != '"') return;
+    p++;
+    const char *q = strchr(p, '"');
+    if (!q) return;
+    size_t n = (size_t)(q - p);
+    if (n >= outsz) n = outsz - 1;
+    memcpy(out, p, n);
+    out[n] = 0;
 }
 
 /* 取 "segments":[15,10] 数组 */
@@ -721,11 +929,156 @@ static void handle_line(const char *line, int fd) {
 
     if (strstr(line, "\"release\"")) {
         char gate[PATH_LEN];
+        int blocked = 0, tripped = 0;
+        pthread_mutex_lock(&G.lock);
+        struct slot *sl = &G.slots[cmd_slot % MAX_SLOTS];
+        if (sl->used && sl->slot == cmd_slot) {
+            if (sl->trip || sl->trip_pending) tripped = 1;
+        }
+        if (tripped) {
+            evf_locked("%d 号槽已熔断急停，拒绝放行（不出单）", cmd_slot);
+            blocked = 1;
+        }
+        pthread_mutex_unlock(&G.lock);
+        if (blocked) {
+            send_reply(fd,
+                "{\"ok\":false,\"slot\":%d,\"released\":false,"
+                "\"tripped\":true,\"error\":\"已熔断急停，禁止放行且不出单\"}",
+                cmd_slot);
+            persist_state();
+            return;
+        }
         snprintf(gate, sizeof(gate), "%s/gate_slot%d", G.data_dir, cmd_slot);
         int f = open(gate, O_WRONLY | O_CREAT, 0644);
         if (f >= 0) { close(f); }
         evf("控台放行 %d 号槽次段（gate 已置位）", cmd_slot);
         send_reply(fd, "{\"ok\":true,\"slot\":%d,\"released\":true}", cmd_slot);
+        persist_state();
+        return;
+    }
+
+    /*
+     * 停检温漂补正：整数脉冲逐笔累加到末段目标。
+     * 仅在 HOLD 停检阶段受理；其余阶段一律拒收且现态不变。
+     * 累计绝对值超过 COMP_LIMIT 即熔断急停（禁放行、不出单）。
+     */
+    if (strstr(line, "\"compensate\"")) {
+        int pulse = json_get_sint(line, "delta",
+                     json_get_sint(line, "pulse", 0));
+        char phase[32];
+        int ok = 1, tripped = 0, comp = 0, pulses = 0;
+        long now = now_ms();
+        pthread_mutex_lock(&G.lock);
+        struct slot *sl = &G.slots[cmd_slot % MAX_SLOTS];
+        int have = (sl->used && sl->slot == cmd_slot);
+        worker_json_str(have ? sl->state_path : "", "phase", phase, sizeof(phase));
+        if (!have || !sl->alive) {
+            ok = 0;
+            evf_locked("%d 号槽补正拒收：无在途子进程，现态不变", cmd_slot);
+        } else if (sl->trip_pending) {
+            ok = 0; tripped = 1;
+            evf_locked("%d 号槽已熔断急停，补正拒收", cmd_slot);
+        } else if (strcmp(phase, "HOLD") != 0) {
+            ok = 0;
+            sl->blocked = 1;
+            sl->rejected_phase = phase_index(phase);
+            evf_locked("%d 号槽补正拒收：现态 %s 非停检阶段，现态不变",
+                       cmd_slot, phase);
+        } else {
+            if (!sl->window_open || now - sl->last_pulse_ms > COMP_WINDOW_MS) {
+                /* 停检后首笔，或距上一笔已超 1 秒：开启新的累计窗口 */
+                sl->comp = 0;
+                sl->pulse_count = 0;
+                sl->window_open = 1;
+            }
+            sl->last_pulse_ms = now;
+            sl->last_comp_ms = now;
+            sl->comp += pulse;
+            sl->pulse_count++;
+            sl->blocked = 0;
+            comp = sl->comp;
+            pulses = sl->pulse_count;
+            write_comp_file(sl);
+            evf_locked("%d 号槽停检脉冲 %+d，累计 %+d（第 %d 笔）",
+                       cmd_slot, pulse, sl->comp, sl->pulse_count);
+            if (sl->comp > COMP_LIMIT || sl->comp < -COMP_LIMIT) {
+                arm_trip_locked(sl, pulse, COMP_LIMIT);
+                tripped = 1;
+            }
+        }
+        pthread_mutex_unlock(&G.lock);
+        if (!ok) {
+            send_reply(fd,
+                "{\"ok\":false,\"slot\":%d,\"accepted\":false,\"phase\":\"%s\","
+                "\"tripped\":%s,\"error\":\"非停检阶段，脉冲拒收且现态不变\"}",
+                cmd_slot, phase, tripped ? "true" : "false");
+        } else {
+            send_reply(fd,
+                "{\"ok\":true,\"slot\":%d,\"accepted\":true,\"comp\":%d,"
+                "\"pulse_count\":%d,\"tripped\":%s}",
+                cmd_slot, comp, pulses, tripped ? "true" : "false");
+        }
+        persist_state();
+        return;
+    }
+
+    /*
+     * 原样直采：向在途子进程投递 SIGUSR1。单线程 worker 在停检写账本时
+     * 会让异步直采重入同一把锁而自锁（存活线程 1、持锁线程=自身）。
+     */
+    if (strstr(line, "\"direct_sample\"") || strstr(line, "\"direct-sample\"")) {
+        int delivered = 0, rc = 0;
+        pthread_mutex_lock(&G.lock);
+        struct slot *sl = &G.slots[cmd_slot % MAX_SLOTS];
+        if (sl->used && sl->slot == cmd_slot && sl->alive && sl->worker_pid > 0) {
+            rc = kill(sl->worker_pid, SIGUSR1);
+            delivered = (rc == 0);
+            evf_locked("%d 号槽原样直采：向子进程 pid=%d 投递 SIGUSR1（mode=as_is）",
+                       cmd_slot, (int)sl->worker_pid);
+        } else {
+            evf_locked("%d 号槽原样直采失败：无在途子进程", cmd_slot);
+        }
+        pthread_mutex_unlock(&G.lock);
+        send_reply(fd,
+            "{\"ok\":%s,\"slot\":%d,\"delivered\":%s,\"mode\":\"as_is\","
+            "\"signal\":\"SIGUSR1\",\"error\":%s}",
+            delivered ? "true" : "false", cmd_slot,
+            delivered ? "true" : "false",
+            delivered ? "null" : "\"无在途子进程或信号投递失败\"");
+        persist_state();
+        return;
+    }
+
+    /* 强制回收：SIGKILL 打穿自锁，腾出槽位；绝不出合格单 */
+    if (strstr(line, "\"reclaim\"")) {
+        int reclaimed = 0;
+        pid_t wpid = -1;
+        pthread_mutex_lock(&G.lock);
+        struct slot *sl = &G.slots[cmd_slot % MAX_SLOTS];
+        if (sl->used && sl->slot == cmd_slot && sl->worker_pid > 0
+            && (sl->alive || sl->self_lock_detected)) {
+            wpid = sl->worker_pid;
+            kill(wpid, SIGKILL);
+            sl->alive = 0;
+            sl->reclaimed = 1;
+            sl->reclaimed_at = now_ms();
+            sl->term_sig = SIGKILL;
+            sl->exit_code = 128 + SIGKILL;
+            sl->trip_pending = 0;
+            sl->trip = 1;   /* 自锁/熔断槽位被回收后一律禁止放行 */
+            reclaimed = 1;
+            evf_locked("%d 号槽强制回收：SIGKILL 结束自锁子进程 pid=%d，腾出槽位",
+                       cmd_slot, (int)wpid);
+        } else {
+            evf_locked("%d 号槽强制回收：当前无可回收的子进程", cmd_slot);
+        }
+        pthread_mutex_unlock(&G.lock);
+        send_reply(fd,
+            "{\"ok\":%s,\"slot\":%d,\"reclaimed\":%s,\"worker_pid\":%d,"
+            "\"error\":%s}",
+            reclaimed ? "true" : "false", cmd_slot,
+            reclaimed ? "true" : "false", (int)wpid,
+            reclaimed ? "null" : "\"无可回收子进程\"");
         persist_state();
         return;
     }

@@ -8,6 +8,13 @@
      接单线程退出不留驻、两子进程存活；放行后各出 50/60 合格单。
   S3 强杀控台主进程：主进程不做清理，两在途子进程 1 秒内急停，
      无孤儿、无合格单；重拉控台后旧合格单仍可查、可继续派单。
+  S4 原样直采自锁诊断：稳态 1 号槽停 40 后触发直采，页面列出存活子进程号、
+     存活线程数 1、持锁线程号=自身；放行仍停 40，SIGTERM 不退出无急停记录；
+     强制回收后进程结束、槽位腾出且不出单。
+  S5 停检温漂补正：仅 HOLD 收整数脉冲，其余阶段拒收且现态不变；累计绝对值
+     超 5 即 1 秒内熔断急停、禁放行且不出单。
+  S6 双槽并发补正：1 号 +3/-1（累计 +2）放行到 52 出带补正/脉冲数的合格单；
+     2 号 +4/+3（累计 +7）熔断停 45；控台主进程号全程不变。
 """
 import json
 import os
@@ -300,11 +307,20 @@ def scenario_kill_and_restart(base):
         check("S3 2 号槽子进程 1 秒内急停退出", gone2, f"elapsed={elapsed:.2f}s")
 
         # 不留孤儿：进程表中无 slot-worker，且无被 init 收养的
-        time.sleep(0.3)
-        orphans = subprocess.run(
-            ["pgrep", "-x", "slot-worker"], capture_output=True, text=True)
-        check("S3 无孤儿槽位子进程", orphans.returncode != 0 or orphans.stdout.strip() == "",
-              f"pgrep={orphans.stdout.strip()}")
+        def no_live_worker():
+            alive = []
+            for name in os.listdir("/proc"):
+                if not name.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{name}/comm", encoding="utf-8") as f:
+                        if f.read().strip() == "slot-worker":
+                            alive.append(int(name))
+                except (OSError, ValueError):
+                    continue
+            return alive
+        check("S3 无孤儿槽位子进程", wait_until(lambda: no_live_worker() == [], 2.0),
+              f"slot-workers={no_live_worker()}")
         st1 = worker_state(d, 1); st2 = worker_state(d, 2)
         check("S3 两槽均落 ESTOP 且记录 SIGTERM",
               st1["phase"] == "ESTOP" and st1["term_sig"] == 15
@@ -347,6 +363,239 @@ def scenario_kill_and_restart(base):
         p2.wait(timeout=5)
 
 
+# ---------------- S4 原样直采自锁诊断 ----------------
+
+def scenario_direct_sample_self_lock(base):
+    print("\n===== S4 稳态原样直采：单线程子进程重入同锁自锁 =====")
+    d = os.path.join(base, "s4")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    p, sock = start_console(d, "steady")
+    cpid = p.pid
+    try:
+        reply = json.loads(call(sock, {"cmd": "dispatch", "slot": 1,
+                                       "segments": [15, 10], "hold_first": 1}))
+        check("S4 1 号槽派单受理", reply.get("ok") is True)
+        check("S4 1 号槽停检 40", wait_temp(d, 1, 40, 6.0)
+              and wait_phase(d, 1, "HOLD", 2.0))
+        wpid = worker_state(d, 1)["pid"]
+
+        r = json.loads(call(sock, {"cmd": "direct_sample", "slot": 1}))
+        check("S4 原样直采 SIGUSR1 投递成功", r.get("ok") is True
+              and r.get("delivered") is True and r.get("mode") == "as_is")
+
+        def self_locked():
+            st = worker_state(d, 1)
+            ds = st.get("direct_sample") or {}
+            return (ds.get("state") == "DEADLOCK" and st.get("thread_count") == 1
+                    and st.get("lock_holder_tid") == st.get("self_tid")
+                    and st.get("lock_holder_is_self") is True)
+
+        check("S4 页面可列出存活线程数 1 及持锁线程号=自身", wait_until(self_locked, 4.0),
+              json.dumps(worker_state(d, 1).get("direct_sample"), ensure_ascii=False))
+        st = worker_state(d, 1)
+        check("S4 存活子进程号与实际一致", proc_alive(wpid) and st["pid"] == wpid,
+              f"pid={wpid}")
+        check("S4 自锁后仍停在 40 的 HOLD", st["phase"] == "HOLD" and st["temp"] == 40,
+              f"phase={st['phase']} temp={st['temp']}")
+
+        # 放行：gate 出现但子进程卡死，仍停 40 不出单
+        call(sock, {"cmd": "release", "slot": 1})
+        time.sleep(1.0)
+        st = worker_state(d, 1)
+        check("S4 放行后仍停 40 且不出单", st["phase"] == "HOLD" and st["temp"] == 40
+              and report_count(d) == 0,
+              f"phase={st['phase']} temp={st['temp']}")
+
+        # SIGTERM：仅置位，无力落 ESTOP
+        os.kill(wpid, signal.SIGTERM)
+        time.sleep(0.8)
+        st = worker_state(d, 1)
+        cs = console_state(d)
+        rec = next((x for x in cs["slots"] if x["slot"] == 1), None)
+        check("S4 SIGTERM 后子进程不退出", proc_alive(wpid) and st["alive"] is True)
+        check("S4 SIGTERM 后无急停记录", st["phase"] != "ESTOP"
+              and st.get("term_sig") is None and rec and rec["term_sig"] is None,
+              f"phase={st['phase']} term_sig={st.get('term_sig')}")
+        check("S4 事件流未记录急停", not any("急停" in e["text"] and "1 号槽" in e["text"]
+                                             for e in cs["events"]))
+
+        # 强制回收：SIGKILL 打穿自锁
+        r = json.loads(call(sock, {"cmd": "reclaim", "slot": 1}))
+        check("S4 强制回收成功", r.get("ok") is True and r.get("worker_pid") == wpid,
+              json.dumps(r, ensure_ascii=False))
+        check("S4 强制回收后进程结束", wait_until(lambda: not proc_alive(wpid), 2.0))
+        rec = next((x for x in console_state(d)["slots"] if x["slot"] == 1), None)
+        check("S4 强制回收后槽位腾出且不再存活",
+              rec is not None and rec["alive"] is False and rec["reclaimed"] is True,
+              json.dumps(rec, ensure_ascii=False))
+        check("S4 强制回收不出单", report_count(d) == 0)
+        r = json.loads(call(sock, {"cmd": "release", "slot": 1}))
+        check("S4 强制回收后仍禁放行", r.get("ok") is False and r.get("tripped") is True)
+        check("S4 控台主进程未受影响", proc_alive(cpid))
+    finally:
+        if proc_alive(cpid):
+            os.kill(cpid, signal.SIGKILL)
+        p.wait(timeout=5)
+
+
+# ---------------- S5 停检温漂补正 / 熔断 ----------------
+
+def scenario_compensation_trip(base):
+    print("\n===== S5 停检温漂补正：仅 HOLD 受理，累计超 5 熔断急停 =====")
+    d = os.path.join(base, "s5")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    p, sock = start_console(d, "steady")
+    cpid = p.pid
+    try:
+        call(sock, {"cmd": "dispatch", "slot": 1,
+                    "segments": [15, 10], "hold_first": 1})
+        # 升温阶段（HEAT1）发脉冲：拒收且现态不变
+        time.sleep(0.4)
+        st_before = worker_state(d, 1)
+        r = json.loads(call(sock, {"cmd": "compensate", "slot": 1, "delta": 3}))
+        time.sleep(0.3)
+        st_after = worker_state(d, 1)
+        check("S5 升温阶段补正被拒收", r.get("ok") is False
+              and r.get("accepted") is False and r.get("phase") == "HEAT1",
+              json.dumps(r, ensure_ascii=False))
+        check("S5 拒收后现态不变（无补正、相位照旧）",
+              st_after["phase"] == "HEAT1" and st_after.get("temp_comp") == 0
+              and st_after.get("pulse_count") == 0,
+              f"phase={st_after['phase']} comp={st_after.get('temp_comp')}")
+
+        check("S5 到 40 停检", wait_temp(d, 1, 40, 6.0)
+              and wait_phase(d, 1, "HOLD", 2.0))
+        r1 = json.loads(call(sock, {"cmd": "compensate", "slot": 1, "delta": 3}))
+        r2 = json.loads(call(sock, {"cmd": "compensate", "slot": 1, "delta": -1}))
+        check("S5 停检阶段逐笔累加", r1.get("ok") is True and r1.get("comp") == 3
+              and r2.get("ok") is True and r2.get("comp") == 2,
+              f"r1={r1} r2={r2}")
+        def comp_applied():
+            st = worker_state(d, 1)
+            return (st.get("temp_comp") == 2 and st.get("pulse_count") == 2
+                    and st.get("final_target") == 52)
+        check("S5 补正落到末段目标 50→52", wait_until(comp_applied, 2.0),
+              f"comp={worker_state(d,1).get('temp_comp')} "
+              f"target={worker_state(d,1).get('final_target')}")
+
+        # 累计 +2 → +7，绝对值超 5，1 秒内熔断急停
+        t0 = time.time()
+        r = json.loads(call(sock, {"cmd": "compensate", "slot": 1, "delta": 5}))
+        check("S5 累计超限返回熔断标记", r.get("ok") is True
+              and r.get("comp") == 7 and r.get("tripped") is True,
+              json.dumps(r, ensure_ascii=False))
+        check("S5 1 秒内熔断急停",
+              wait_until(lambda: worker_state(d, 1)["phase"] == "ESTOP", 1.0, 0.02)
+              and time.time() - t0 <= 1.05, f"elapsed={time.time()-t0:.2f}s")
+        st = worker_state(d, 1)
+        check("S5 急停记录 SIGTERM 且停在 40", st["term_sig"] == 15 and st["temp"] == 40,
+              f"term_sig={st.get('term_sig')} temp={st['temp']}")
+        r = json.loads(call(sock, {"cmd": "release", "slot": 1}))
+        check("S5 熔断后禁放行", r.get("ok") is False and r.get("tripped") is True)
+        time.sleep(1.0)
+        check("S5 熔断后不出单", report_count(d) == 0)
+        cs = console_state(d)
+        rec = next((x for x in cs["slots"] if x["slot"] == 1), None)
+        check("S5 控台记录 trip=true", rec and rec["trip"] is True,
+              json.dumps(rec, ensure_ascii=False))
+    finally:
+        if proc_alive(cpid):
+            os.kill(cpid, signal.SIGKILL)
+        p.wait(timeout=5)
+
+
+# ---------------- S6 双槽并发补正 ----------------
+
+def scenario_concurrent_compensation(base):
+    print("\n===== S6 双槽并发补正：1 号 +2 放行 52 出单，2 号 +7 熔断停 45 =====")
+    d = os.path.join(base, "s6")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    p, sock = start_console(d, "steady")
+    cpid = p.pid
+    try:
+        import threading
+        replies = {}
+
+        def dispatch(slot, segs):
+            replies[slot] = json.loads(call(
+                sock, {"cmd": "dispatch", "slot": slot,
+                       "segments": segs, "hold_first": 1}))
+
+        t1 = threading.Thread(target=dispatch, args=(1, [15, 10]))
+        t2 = threading.Thread(target=dispatch, args=(2, [20, 15]))
+        t1.start(); t2.start(); t1.join(); t2.join()
+        check("S6 两槽并发派单受理", replies[1].get("ok") and replies[2].get("ok"))
+        check("S6 两槽停首段 40/45", wait_temp(d, 1, 40, 6.0)
+              and wait_temp(d, 2, 45, 6.0) and wait_phase(d, 1, "HOLD", 2.0)
+              and wait_phase(d, 2, "HOLD", 2.0))
+
+        # 并发四笔：1 号 +3/-1，2 号 +4/+3
+        out = {}
+        out_lock = __import__("threading").Lock()
+
+        def pulse(slot, delta):
+            v = json.loads(call(sock, {"cmd": "compensate", "slot": slot, "delta": delta}))
+            with out_lock:
+                out[(slot, delta)] = v
+
+        ts = [threading.Thread(target=pulse, args=(1, 3)),
+              threading.Thread(target=pulse, args=(2, 4)),
+              threading.Thread(target=pulse, args=(1, -1)),
+              threading.Thread(target=pulse, args=(2, 3))]
+        for t in ts: t.start()
+        for t in ts: t.join()
+        check("S6 四笔脉冲均受理",
+              all(v.get("ok") for v in out.values()),
+              json.dumps({f"{k[0]}:{k[1]:+d}": v for k, v in out.items()},
+                         ensure_ascii=False))
+
+        cs = console_state(d)
+        s1 = next(x for x in cs["slots"] if x["slot"] == 1)
+        s2 = next(x for x in cs["slots"] if x["slot"] == 2)
+        def slot_tripped(slot):
+            rec = next((x for x in console_state(d)["slots"] if x["slot"] == slot), None)
+            return rec and rec.get("trip") is True
+        check("S6 1 号累计 +2 未熔断", s1["comp"] == 2 and s1["trip"] is False,
+              json.dumps(s1, ensure_ascii=False))
+        check("S6 2 号累计 +7 已熔断", s2["comp"] == 7
+              and wait_until(lambda: slot_tripped(2), 1.0),
+              json.dumps(s2, ensure_ascii=False))
+
+        # 2 号熔断停在 45
+        ok = wait_until(lambda: worker_state(d, 2)["phase"] == "ESTOP", 2.0)
+        st2 = worker_state(d, 2)
+        check("S6 2 号熔断停 45 且 SIGTERM", ok and st2["temp"] == 45
+              and st2["term_sig"] == 15, f"temp={st2['temp']} sig={st2.get('term_sig')}")
+        r = json.loads(call(sock, {"cmd": "release", "slot": 2}))
+        check("S6 2 号禁放行", r.get("ok") is False and r.get("tripped") is True)
+
+        # 1 号放行跑到 52 出合格单
+        r = json.loads(call(sock, {"cmd": "release", "slot": 1}))
+        check("S6 1 号放行成功", r.get("ok") is True)
+        ok = wait_until(lambda: worker_state(d, 1)["phase"] == "DONE", 8.0)
+        st1 = worker_state(d, 1)
+        check("S6 1 号跑完到 52", ok and st1["temp"] == 52, f"temp={st1['temp']}")
+        reps = list_reports(d)
+        check("S6 仅一份合格单（2 号熔断不出单）", len(reps) == 1, f"reports={reps}")
+        if reps:
+            rj = read_json(os.path.join(d, "reports", reps[0]))
+            cmp = rj.get("compensation") or {}
+            check("S6 合格单带累计补正与脉冲数",
+                  rj["slot"] == 1 and rj["final_temp"] == 52 and rj["qualified"]
+                  and cmp.get("cumulative") == 2 and cmp.get("pulse_count") == 2
+                  and rj.get("temp_comp") == 2 and rj.get("pulse_count") == 2,
+                  json.dumps(rj, ensure_ascii=False))
+        check("S6 控台主进程号全程不变", proc_alive(cpid)
+              and console_state(d)["pid"] == cpid)
+    finally:
+        if proc_alive(cpid):
+            os.kill(cpid, signal.SIGKILL)
+        p.wait(timeout=5)
+
+
 def main():
     base = "/tmp/aging-e2e"
     shutil.rmtree(base, ignore_errors=True)
@@ -354,6 +603,9 @@ def main():
     scenario_buggy(base)
     scenario_steady(base)
     scenario_kill_and_restart(base)
+    scenario_direct_sample_self_lock(base)
+    scenario_compensation_trip(base)
+    scenario_concurrent_compensation(base)
 
     print("\n================ 汇总 ================")
     nfail = sum(1 for _, ok, _ in results if not ok)

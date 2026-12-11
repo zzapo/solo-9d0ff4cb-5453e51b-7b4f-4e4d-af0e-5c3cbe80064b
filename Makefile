@@ -22,7 +22,7 @@ $(BIN)/slot_worker: $(SRC)/slot_worker.c | $(BIN)
 run: build
 	python3 -I web/app.py
 
-# 端到端三场景测试（故障复现 / 稳态联动 / 强杀急停+重拉）
+# 端到端六场景测试（故障复现 / 稳态联动 / 强杀急停+重拉 / 直采自锁 / 补正熔断 / 双槽并发）
 test: build
 	python3 -I tests/e2e_scenarios.py
 

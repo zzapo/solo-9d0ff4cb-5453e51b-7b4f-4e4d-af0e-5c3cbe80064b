@@ -149,35 +149,77 @@ th{color:var(--muted);font-weight:500;font-size:12px}
       初温固定 25℃；段位温升逐段累加。派单后子进程在首段目标温度停检，点“放行次段”才继续。</p>
   </div>
 
+  <!-- 停检温漂补正 / 直采自锁诊断 -->
+  <div class="card rca">
+    <h2>④ 停检温漂补正 · 原样直采自锁诊断</h2>
+    <p class="small muted" style="margin-top:0">
+      温漂脉冲仅在 <b>HOLD 停检</b>阶段受理，逐笔累加到末段目标；累计绝对值超过
+      <code>5</code> 即 1 秒内熔断急停（禁放行、不出单）。原样直采向子进程投递
+      <code>SIGUSR1</code>，单线程子进程写账本时会重入同一把锁而自锁：
+      页面可见存活线程数 1、持锁线程号等于自身，此时放行无效、SIGTERM 不退出，
+      只有强制回收（SIGKILL）才能腾出槽位且不出单。</p>
+    <table>
+      <thead><tr><th>槽位</th><th>温漂脉冲</th><th>补正/脉冲数</th><th>诊断</th><th>操作</th></tr></thead>
+      <tbody>
+        <tr>
+          <td>1 号槽</td>
+          <td><input id="p1delta" type="number" value="3" size="4" class="mono" style="width:76px"></td>
+          <td class="mono small" id="p1comp">—</td>
+          <td class="small" id="p1diag">—</td>
+          <td><div class="row">
+            <button class="btn" onclick="compensate(1)">发送脉冲</button>
+            <button class="btn" onclick="directSample(1)">原样直采</button>
+            <button class="btn danger" onclick="reclaim(1)">强制回收</button>
+          </div></td>
+        </tr>
+        <tr>
+          <td>2 号槽</td>
+          <td><input id="p2delta" type="number" value="4" size="4" class="mono" style="width:76px"></td>
+          <td class="mono small" id="p2comp">—</td>
+          <td class="small" id="p2diag">—</td>
+          <td><div class="row">
+            <button class="btn" onclick="compensate(2)">发送脉冲</button>
+            <button class="btn" onclick="directSample(2)">原样直采</button>
+            <button class="btn danger" onclick="reclaim(2)">强制回收</button>
+          </div></td>
+        </tr>
+      </tbody>
+    </table>
+    <div class="row" style="margin-top:12px">
+      <button class="btn" onclick="compensatePair()">稳态并发：1 号 +3/-1，2 号 +4/+3</button>
+      <span class="small muted">用于验收：2 号累计 +7 熔断停 45；1 号累计 +2 放行到 52 出合格单。</span>
+    </div>
+  </div>
+
   <!-- 接单线程 -->
   <div class="card">
-    <h2>④ 接单线程（order-acceptor）生命周期</h2>
+    <h2>⑤ 接单线程（order-acceptor）生命周期</h2>
     <table><thead><tr><th>线程 TID</th><th>槽位</th><th>状态</th><th>创建时刻</th><th>退出时刻</th></tr></thead>
       <tbody id="acceptorBody"><tr><td colspan="5" class="muted">暂无记录</td></tr></tbody></table>
   </div>
 
   <!-- 槽位子进程 -->
   <div class="card">
-    <h2>⑤ 槽位子进程 / 温度 / 实收信号</h2>
+    <h2>⑥ 槽位子进程 / 温度 / 实收信号</h2>
     <div id="slotBox" class="grid g2"></div>
   </div>
 
   <!-- 合格单 -->
   <div class="card">
-    <h2>⑥ 合格单（仅全部段位跑完才出具）</h2>
-    <table><thead><tr><th>报告文件</th><th>槽位</th><th>合格</th><th>初温→终温</th><th>worker PID</th><th>出具时间</th></tr></thead>
-      <tbody id="reportBody"><tr><td colspan="6" class="muted">暂无合格单</td></tr></tbody></table>
+    <h2>⑦ 合格单（仅全部段位跑完才出具 / 含补正与脉冲数）</h2>
+    <table><thead><tr><th>报告文件</th><th>槽位</th><th>合格</th><th>初温→终温</th><th>累计补正/脉冲数</th><th>worker PID</th><th>出具时间</th></tr></thead>
+      <tbody id="reportBody"><tr><td colspan="7" class="muted">暂无合格单</td></tr></tbody></table>
   </div>
 
   <!-- 进程表视角 -->
   <div class="card">
-    <h2>⑦ 进程表视角（孤儿检查）</h2>
+    <h2>⑧ 进程表视角（孤儿检查）</h2>
     <div id="procView" class="mono small muted">—</div>
   </div>
 
   <!-- 事件流 -->
   <div class="card">
-    <h2>⑧ 控台事件流</h2>
+    <h2>⑨ 控台事件流</h2>
     <div class="eventlog" id="eventLog"><div class="muted">等待事件…</div></div>
   </div>
 
@@ -235,6 +277,32 @@ async function release(slot){
   const r=await api("/api/release",{method:"POST",body:JSON.stringify({slot})});
   flash(r.ok?`${slot} 号槽已放行次段`:(r.error||"放行失败"), r.ok?"ok":"bad");
 }
+async function compensate(slot, delta){
+  const d = delta===undefined ? parseInt($("p"+slot+"delta").value, 10) : delta;
+  const r=await api("/api/compensate",{method:"POST",
+    body:JSON.stringify({slot, delta:isNaN(d)?0:d})});
+  flash(r.ok
+    ? `${slot} 号槽脉冲 ${d>0?"+":""}${d} 受理，累计 ${r.comp>0?"+":""}${r.comp}（第 ${r.pulse_count} 笔）`
+      + (r.tripped?" · 已熔断急停":"")
+    : `${slot} 号槽补正拒收：${r.error||"非停检阶段"}（${r.phase||"—"}）`,
+    r.ok&&!r.tripped?"ok":"bad");
+}
+async function compensatePair(){
+  // 并发各两笔：1 号 +3/-1（累计 +2）；2 号 +4/+3（累计 +7，触发熔断）
+  const seq=[compensate(1,3), compensate(2,4), compensate(1,-1), compensate(2,3)];
+  await Promise.all(seq);
+  flash("并发脉冲已发送：2 号累计 +7 应熔断停 45；1 号累计 +2，放行后到 52","ok");
+}
+async function directSample(slot){
+  const r=await api("/api/direct-sample",{method:"POST",body:JSON.stringify({slot})});
+  flash(r.ok?`${slot} 号槽原样直采已投递 SIGUSR1（异步重入同锁即自锁）`:(r.error||"直采失败"),
+    r.ok?"ok":"bad");
+}
+async function reclaim(slot){
+  const r=await api("/api/reclaim",{method:"POST",body:JSON.stringify({slot})});
+  flash(r.ok?`${slot} 号槽已强制回收 pid=${r.worker_pid}，槽位腾出且不出单`:(r.error||"回收失败"),
+    r.ok?"bad":"bad");
+}
 
 function renderAcceptors(list){
   const b=$("acceptorBody");
@@ -249,9 +317,28 @@ function renderSlots(slots){
   const box=$("slotBox");
   if(!slots.length){ box.innerHTML='<div class="muted small">暂无槽位状态</div>'; return; }
   box.innerHTML=slots.map(s=>{
-    const maxT=Math.max(100,(s.targets&&s.targets.length?s.targets[s.targets.length-1]:80));
+    const tgt = (s.targets&&s.targets.length)?s.targets[s.targets.length-1]:80;
+    const maxT=Math.max(100,tgt+Math.max(0,s.temp_comp||0),s.temp);
     const pct=Math.min(100,Math.round(s.temp/maxT*100));
     const alivePill=s.alive?'<span class="pill ok">进程存活</span>':'<span class="pill bad">已退出</span>';
+    const ds=s.direct_sample||{};
+    const selfLock = s.alive && ds.state==="DEADLOCK";
+    const compPill = (s.comp|0)!==0
+      ? `<span class="pill ${s.trip?"bad":"warn"}">补正 ${s.comp>0?"+":""}${s.comp} / ${s.pulse_count} 笔</span>`
+      : '<span class="pill idle">无补正</span>';
+    let diag = '<span class="muted">—</span>';
+    if(s.trip) diag = '<span class="pill bad">已熔断急停（禁放行/不出单）</span>';
+    else if(s.self_lock_detected || selfLock){
+      diag = `<span class="pill bad">直采自锁</span>
+        <span class="mono small">存活线程 ${ds.thread_count??s.thread_count} ·
+        持锁线程 ${ds.lock_holder_tid??s.lock_holder_tid} ·
+        自身 ${ds.self_tid??s.self_tid}</span>`;
+    }else if(s.comp_blocked){
+      diag = `<span class="pill warn">补正拒收</span>
+        <span class="small">现态 ${s.comp_rejected_phase}（非停检，未改动）</span>`;
+    }else if(s.reclaimed){
+      diag = '<span class="pill bad">已强制回收</span>';
+    }
     return `<div class="card" style="background:var(--panel2);margin:0">
       <div class="row" style="justify-content:space-between">
         <b>${s.slot} 号槽</b>${phasePill(s.phase)} ${alivePill}
@@ -261,6 +348,10 @@ function renderSlots(slots){
         <b>父进程 PPID</b><span class="mono">${s.ppid}</span>
         <b>当前温度</b><span class="mono" style="font-size:16px">${s.temp}℃</span>
         <b>温升段</b><span class="mono small">[${s.segments.join(",")}] → 目标 [${s.targets.join(",")}]</span>
+        <b>温漂补正</b><span>${compPill} <span class="mono small">末段 ${s.base_final_target??"—"} → ${s.final_target??"—"}℃</span></span>
+        <b>存活线程数</b><span class="mono">${s.thread_count??"—"}</span>
+        <b>持锁线程号</b><span class="mono">${s.lock_holder_tid??"—"}${s.lock_holder_is_self?"（=自身）":""}</span>
+        <b>直采诊断</b><span>${diag}</span>
         <b>实收信号</b><span class="mono">${s.term_sig_name?("<b style='color:var(--bad)'>"+s.term_sig_name+" ("+s.term_sig+")</b>"):"—"}</span>
         <b>退出码</b><span class="mono">${s.exit_code==null?"—":s.exit_code}</span>
         <b>合格单</b><span class="mono small">${s.report?("已出: "+s.report.split("/").pop()):"无（未完检/急停）"}</span>
@@ -273,11 +364,13 @@ function renderSlots(slots){
 }
 function renderReports(reps){
   const b=$("reportBody");
-  if(!reps.length){ b.innerHTML='<tr><td colspan="6" class="muted">暂无合格单</td></tr>'; return; }
-  b.innerHTML=reps.map(r=>{const d=r.data;return `<tr>
+  if(!reps.length){ b.innerHTML='<tr><td colspan="7" class="muted">暂无合格单</td></tr>'; return; }
+  b.innerHTML=reps.map(r=>{const d=r.data;const cmp=d.compensation||{};
+    return `<tr>
     <td class="mono small">${r.file}</td><td>${d.slot}</td>
     <td>${d.qualified?'<span class="pill ok">合格</span>':'<span class="pill bad">不合格</span>'}</td>
     <td class="mono">${d.init_temp} → ${d.final_temp}℃</td>
+    <td class="mono">${cmp.cumulative!=null?((cmp.cumulative>0?"+":"")+cmp.cumulative+" / "+(cmp.pulse_count??0)+" 笔"):(d.temp_comp!=null?((d.temp_comp>0?"+":"")+d.temp_comp+" / "+(d.pulse_count??0)+" 笔"):"—")}</td>
     <td class="mono">${d.worker_pid}</td>
     <td class="mono small">${fmtTime(d.issued_at_ms)}</td></tr>`;}).join("");
 }

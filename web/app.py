@@ -32,6 +32,9 @@ _proc_lock = threading.Lock()
 _proc = None  # subprocess.Popen 控台句柄
 _mode = None
 
+_SIG_NAMES = {1: "SIGHUP", 2: "SIGINT", 3: "SIGQUIT", 9: "SIGKILL",
+              10: "SIGUSR1", 15: "SIGTERM"}
+
 
 def _ensure_dirs():
     os.makedirs(DATA_DIR, exist_ok=True)
@@ -174,6 +177,10 @@ def snapshot():
     """汇总页面所需的完整状态。"""
     pid = console_pid()
     console_state = _read_json(os.path.join(DATA_DIR, "console_state.json"))
+    ctrl_slots = {}
+    if console_state:
+        for rec in console_state.get("slots", []):
+            ctrl_slots[rec.get("slot")] = rec
     slots = []
     for name in sorted(os.listdir(DATA_DIR)) if os.path.isdir(DATA_DIR) else []:
         if not (name.startswith("slot") and name.endswith("_state.json")):
@@ -181,6 +188,19 @@ def snapshot():
         st = _read_json(os.path.join(DATA_DIR, name))
         if st:
             st["proc_alive"] = _pid_alive(st.get("pid", -1))
+            rec = ctrl_slots.get(st.get("slot"))
+            if rec:
+                # 控台侧的补正/熔断/直采/回收诊断并入页面视角
+                for k in ("comp", "pulse_count", "trip", "comp_blocked",
+                          "comp_rejected_phase", "self_lock_detected", "reclaimed"):
+                    if k in rec:
+                        st[k] = rec[k]
+                if rec.get("alive") is False:
+                    st["alive"] = False
+                    if rec.get("term_sig"):
+                        st["term_sig"] = rec["term_sig"]
+                        st["term_sig_name"] = _SIG_NAMES.get(rec["term_sig"],
+                                                             f"SIG{rec['term_sig']}")
             slots.append(st)
     reports = []
     rdir = os.path.join(DATA_DIR, "reports")
@@ -303,6 +323,20 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/api/release":
                 payload = self._body_json()
                 req = {"cmd": "release", "slot": int(payload.get("slot", 1))}
+                return self._json(200, console_call(req))
+            if self.path == "/api/compensate":
+                payload = self._body_json()
+                req = {"cmd": "compensate",
+                       "slot": int(payload.get("slot", 1)),
+                       "delta": int(payload.get("delta", payload.get("pulse", 0)))}
+                return self._json(200, console_call(req))
+            if self.path == "/api/direct-sample":
+                payload = self._body_json()
+                req = {"cmd": "direct_sample", "slot": int(payload.get("slot", 1))}
+                return self._json(200, console_call(req))
+            if self.path == "/api/reclaim":
+                payload = self._body_json()
+                req = {"cmd": "reclaim", "slot": int(payload.get("slot", 1))}
                 return self._json(200, console_call(req))
             if self.path == "/api/reset-data":
                 stop_console()
